@@ -1,0 +1,3 @@
+SELECT COUNT(*) FROM senator;
+SELECT COUNT(*) FROM vote;
+SELECT COUNT(*) FROM voted;
