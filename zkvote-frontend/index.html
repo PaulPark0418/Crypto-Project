@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QuietBallot</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;500;600;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/style.css">
+
+  <!-- Where the crypto libraries come from. To serve them yourselves instead
+       of from the CDN, point these at /vendor/... and in Express add:
+       app.use('/vendor', express.static('node_modules'))  -->
+  <script type="importmap">
+  {
+    "imports": {
+      "@noble/hashes/": "https://cdn.jsdelivr.net/npm/@noble/hashes@2/",
+      "@noble/ciphers/": "https://cdn.jsdelivr.net/npm/@noble/ciphers@2/",
+      "poseidon-lite": "https://cdn.jsdelivr.net/npm/poseidon-lite@0.3.0/+esm"
+    }
+  }
+  </script>
+  <script>window.ZKVOTE_DEMO = false;</script>
+</head>
+<body>
+  <div id="demo-bar" class="demo-bar" hidden>
+    <span>Demo mode: fake server and fake proofs, saved in this browser only. Sign-in code is 123456.</span>
+    <button id="demo-reset" type="button">Reset demo</button>
+  </div>
+  <header class="site-head">
+    <a class="wordmark" href="#home">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="10" rx="2" fill="currentColor"/><rect x="7" y="3" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.5 8l2 2 3.5-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      QuietBallot
+    </a>
+    <nav id="nav" aria-label="Main"></nav>
+  </header>
+  <main id="app" tabindex="-1"></main>
+  <footer class="site-foot">
+    <span>Built for CSC 354 Applied Cryptography at Davidson College.</span>
+    <a href="#how">How anonymity works</a>
+  </footer>
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>
