@@ -3,8 +3,12 @@ pragma circom 2.1.6;
 
 include "../node_modules/circomlib/circuits/poseidon.circom";
 include "../node_modules/circomlib/circuits/babyjub.circom";
+include "../node_modules/circomlib/circuits/comparators.circom";
 
-template Voting(DEPTH) {
+template Voting(DEPTH, MAX_CHOICES) {
+
+    // vote is range-checked with 4 bits below, so at most 16 choices.
+    assert(MAX_CHOICES >= 2 && MAX_CHOICES <= 16);
 
     // ==========================================
     // PUBLIC INPUTS
@@ -100,19 +104,19 @@ template Voting(DEPTH) {
     // 5. VERIFY VOTING CHOICE
     // ==========================================
 
-    // Allowed choices: 0, 1, 2, or 3.
-    // The product is zero only when vote equals
-    // one of those four values (in the field).
+    // Allowed choices: 0, 1, ..., MAX_CHOICES - 1.
+    //
+    // Num2Bits(4) first proves that vote fits in 4 bits (vote < 16).
+    // Without it, LessThan could be fooled by a huge field element
+    // that wraps around. Then LessThan proves vote < MAX_CHOICES.
 
-    signal voteA;
-    signal voteB;
-    signal voteC;
+    component voteBits = Num2Bits(4);
+    voteBits.in <== vote;
 
-    voteA <== vote * (vote - 1);
-    voteB <== (vote - 2) * (vote - 3);
-    voteC <== voteA * voteB;
-
-    voteC === 0;
+    component voteInRange = LessThan(4);
+    voteInRange.in[0] <== vote;
+    voteInRange.in[1] <== MAX_CHOICES;
+    voteInRange.out === 1;
 
 
     // ==========================================
@@ -132,7 +136,7 @@ template Voting(DEPTH) {
 
 
 // ==========================================
-// MAIN CIRCUIT: 1,024 VOTER CAPACITY
+// MAIN CIRCUIT: 1,024 VOTERS, UP TO 10 CHOICES
 // ==========================================
 
 component main {
@@ -142,4 +146,4 @@ component main {
         nullifier,
         ballotCommitment
     ]
-} = Voting(10);
+} = Voting(10, 10);

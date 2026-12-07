@@ -1,16 +1,24 @@
 // The whole voting flow, from the browser's side.
 //
 //   1. Download every leaf of the poll's tree (not just "my path", which would
-//      tell the server who is about to vote) and find my pk among them.
+//      tell the server who is about to vote) and find my leaf Poseidon(pk.x, pk.y).
 //   2. Rebuild the root locally and check it matches the server's root.
-//   3. Unlock sk with the password, build the circuit input, prove.
-//   4. Submit proof + publicSignals with NO cookies (api.submitVote).
+//   3. Pick a random ballot salt and compute
+//         ballotCommitment = Poseidon(vote, ballotSalt, electionId)
+//   4. Unlock sk, compute nullifier = Poseidon(sk, electionId), prove.
+//   5. Submit proof + publicSignals + the opened ballot { vote, salt }, with NO cookies.
+//      The server recomputes the commitment from { vote, salt } and checks it
+//      matches publicSignals[ballotCommitment] (design choice A).
 
+import { randomBytes } from '@noble/hashes/utils.js';
+import { poseidon2, poseidon3 } from 'poseidon-lite';
 import { CONFIG } from './config.js';
-import { api } from './api-client.js';
+import { api } from './api.js';
 import { getPublicKey, withSecretKey } from './crypto/keystore.js';
+import { leafOf } from './crypto/babyjub.js';
 import { merkleProof } from './crypto/merkle.js';
 import { proveVote } from './crypto/prover.js';
+import { randomFieldElement } from './crypto/field.js';
 
 export class NotEligibleError extends Error {
   constructor() { super('Your voting key is not on the voter list for this poll.'); }
@@ -42,11 +50,15 @@ export async function castVote({ poll, choice, password }, onStage = () => {}) {
   const I = CONFIG.INPUTS;
   const pk = getPublicKey();
   if (!pk) throw new Error('No voting key in this browser.');
+  if (!Number.isInteger(choice) || choice < 0 || choice >= Math.min(poll.options.length, CONFIG.MAX_OPTIONS)) {
+    throw new Error('Invalid choice.');
+  }
 
   onStage('tree');
   const tree = await api.getTree(poll.id);
   const leaves = tree.leaves.map(BigInt);
-  const index = leaves.findIndex((leaf) => leaf === BigInt(pk));
+  const myLeaf = leafOf(pk);
+  const index = leaves.findIndex((leaf) => leaf === myLeaf);
   if (index < 0) throw new NotEligibleError();
   const { root, pathElements, pathIndices } = merkleProof(leaves, index, tree.depth);
   if (root.toString() !== String(tree.root)) {
@@ -55,26 +67,43 @@ export async function castVote({ poll, choice, password }, onStage = () => {}) {
     throw new Error('The voter list does not match this poll’s published root.');
   }
 
+  const electionId = BigInt(poll.id);
+  const vote = BigInt(choice);
+  const ballotSalt = randomFieldElement(randomBytes);
+  const ballotCommitment = poseidon3([vote, ballotSalt, electionId]);
+
   onStage('unlock');
   const { proof, publicSignals } = await withSecretKey(password, (sk) => {
     onStage('prove');
+    const nullifier = poseidon2([sk, electionId]);
     return proveVote({
-      [I.sk]: sk.toString(),
-      [I.pathElements]: pathElements.map(String),
-      [I.pathIndices]: pathIndices,
-      [I.root]: root.toString(),
-      [I.pollId]: String(poll.id),
-      [I.choice]: String(choice),
+      [I.merkleRoot]: root.toString(),
+      [I.electionId]: electionId.toString(),
+      [I.nullifier]: nullifier.toString(),
+      [I.ballotCommitment]: ballotCommitment.toString(),
+      [I.privateKey]: sk.toString(),
+      [I.merklePathElements]: pathElements.map(String),
+      [I.merklePathIndices]: pathIndices,
+      [I.vote]: vote.toString(),
+      [I.ballotSalt]: ballotSalt.toString(),
     });
   });
 
   // Catch signal-order mistakes here instead of as a vague server error.
-  if (publicSignals[S.root] !== root.toString() || publicSignals[S.choice] !== String(choice)) {
+  if (
+    publicSignals[S.merkleRoot] !== root.toString() ||
+    publicSignals[S.electionId] !== electionId.toString() ||
+    publicSignals[S.ballotCommitment] !== ballotCommitment.toString()
+  ) {
     throw new Error('Public signals are not in the expected order. Check CONFIG.SIGNALS.');
   }
 
   onStage('submit');
-  const result = await api.submitVote(poll.id, { proof, publicSignals });
+  const result = await api.submitVote(poll.id, {
+    proof,
+    publicSignals,
+    ballot: { vote: vote.toString(), salt: ballotSalt.toString() },
+  });
   const nullifier = publicSignals[S.nullifier];
   rememberVote(poll.id, nullifier);
   return { ...result, nullifier };

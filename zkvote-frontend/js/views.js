@@ -2,9 +2,10 @@
 // ctx = { api, state, go, refreshMe }
 
 import { CONFIG } from './config.js';
-import { ApiError } from './api-client.js';
+import { ApiError } from './api.js';
 import * as keystore from './crypto/keystore.js';
 import { fingerprint } from './crypto/field.js';
+import { samePublicKey } from './crypto/babyjub.js';
 import { castVote, votedReceipt, NotEligibleError } from './vote.js';
 import { esc, relativeTime, statusChip, errorMessage, copyText, plural } from './ui.js';
 
@@ -49,12 +50,10 @@ async function signin(root, _route, ctx) {
     const btn = emailForm.querySelector('button');
     btn.disabled = true;
     try {
-      const res = await ctx.api.requestCode(email);
+      await ctx.api.requestCode(email);
       emailForm.hidden = true;
       codeForm.hidden = false;
-      $(root, '#code-hint').textContent = res.demoCode
-        ? `Demo: the code is ${res.demoCode}.`
-        : `We sent a code to ${email}.`;
+      $(root, '#code-hint').textContent = `We sent a code to ${email}. It can take a minute; check your spam folder too.`;
       $(root, '#code').focus();
     } catch (err) {
       errEl.textContent = errorMessage(err);
@@ -221,7 +220,7 @@ function bindRestore(root, ctx, prefix) {
     btn.disabled = true;
     try {
       const { pk } = await keystore.importBackup($(root, `#${prefix}-json`).value.trim(), $(root, `#${prefix}-pw`).value);
-      if (ctx.state.me.pubkey && ctx.state.me.pubkey !== pk) {
+      if (ctx.state.me.pubkey && !samePublicKey(ctx.state.me.pubkey, pk)) {
         err.textContent = 'Restored, but this is not the key registered to your account. Voting will not work with it.';
       } else {
         ctx.go(ctx.state.me.pubkey ? 'home' : 'setup');
@@ -246,33 +245,6 @@ function restoreScreen(root, ctx) {
 }
 
 /* ---------- Home: poll list ---------- */
-
-const ballotArt = `
-  <svg class="hero-art" viewBox="0 0 320 240" role="img" aria-label="A folded ballot going into a ballot box">
-    <defs>
-      <linearGradient id="box" x1="0" x2="0" y1="0" y2="1">
-        <stop offset="0" stop-color="var(--red)"/><stop offset="1" stop-color="var(--red-deep)"/>
-      </linearGradient>
-    </defs>
-    <ellipse cx="160" cy="222" rx="128" ry="12" fill="var(--shadow)"/>
-    <rect x="58" y="104" width="204" height="116" rx="10" fill="url(#box)"/>
-    <rect x="58" y="104" width="204" height="8" rx="4" fill="var(--red-light)" opacity=".55"/>
-    <rect x="44" y="88" width="232" height="26" rx="8" fill="var(--ink)"/>
-    <rect x="112" y="96" width="96" height="9" rx="4.5" fill="var(--bg)" opacity=".9"/>
-    <g class="ballot-drop">
-      <rect x="120" y="14" width="80" height="94" rx="4" fill="var(--paper)" stroke="var(--line)" transform="rotate(-6 160 60)"/>
-      <g transform="rotate(-6 160 60)">
-        <rect x="132" y="30" width="12" height="12" rx="2" fill="none" stroke="var(--ink)" stroke-width="2"/>
-        <path d="M134 36l4 4 7-9" fill="none" stroke="var(--red)" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-        <rect x="150" y="33" width="36" height="5" rx="2.5" fill="var(--muted)"/>
-        <rect x="132" y="52" width="12" height="12" rx="2" fill="none" stroke="var(--ink)" stroke-width="2"/>
-        <rect x="150" y="55" width="30" height="5" rx="2.5" fill="var(--muted)" opacity=".6"/>
-        <rect x="132" y="74" width="12" height="12" rx="2" fill="none" stroke="var(--ink)" stroke-width="2"/>
-        <rect x="150" y="77" width="26" height="5" rx="2.5" fill="var(--muted)" opacity=".6"/>
-      </g>
-    </g>
-    <text x="160" y="176" text-anchor="middle" class="box-label">NO NAMES</text>
-  </svg>`;
 
 function pollRow(p) {
   const receipt = votedReceipt(p.id);
@@ -302,16 +274,9 @@ async function home(root, _route, ctx) {
     </section>`;
 
   root.innerHTML = `
-    <section class="hero">
-      <div class="hero-text">
-        <h1>Your vote counts. Your name doesn’t.</h1>
-        <p class="lede">Polls for Davidson students and faculty. Every eligible person gets exactly one ballot, and nobody can see who cast it.</p>
-        <div class="row-actions">
-          <a class="btn btn-primary" href="#new">Start a poll</a>
-          <a class="btn" href="#how">How it stays anonymous</a>
-        </div>
-      </div>
-      ${ballotArt}
+    <section class="home-head">
+      <h1>Polls</h1>
+      <a class="btn btn-primary" href="#new">Start a poll</a>
     </section>
     ${group('Open now', open, 'No open polls right now.')}
     ${drafts.length ? group('Your drafts', drafts, '') : ''}
@@ -336,7 +301,7 @@ async function create(root, _route, ctx) {
         <textarea id="desc" rows="2" maxlength="500"></textarea>
 
         <fieldset>
-          <legend>Choices</legend>
+          <legend>Choices <span class="optional">2 to ${CONFIG.MAX_OPTIONS}</span></legend>
           <div id="options"></div>
           <button type="button" class="btn btn-link" id="add-option">+ Add a choice</button>
         </fieldset>
@@ -363,7 +328,7 @@ async function create(root, _route, ctx) {
   const optionsEl = $(root, '#options');
   const addOption = (value = '') => {
     const n = optionsEl.children.length + 1;
-    if (n > 10) return;
+    if (n > CONFIG.MAX_OPTIONS) return;
     const row = document.createElement('div');
     row.className = 'option-edit';
     row.innerHTML = `<input aria-label="Choice ${n}" maxlength="80" placeholder="Choice ${n}">
@@ -376,10 +341,14 @@ async function create(root, _route, ctx) {
   };
   addOption();
   addOption();
-  $(root, '#add-option').addEventListener('click', () => {
+  const addBtn = $(root, '#add-option');
+  const syncAdd = () => { addBtn.hidden = optionsEl.children.length >= CONFIG.MAX_OPTIONS; };
+  addBtn.addEventListener('click', () => {
     addOption();
     optionsEl.lastElementChild?.querySelector('input').focus();
+    syncAdd();
   });
+  optionsEl.addEventListener('click', () => setTimeout(syncAdd));
 
   root.querySelectorAll('input[name=elig]').forEach((r) => r.addEventListener('change', () => {
     $(root, '#email-box').hidden = root.querySelector('input[name=elig]:checked').value !== 'list';
@@ -397,6 +366,7 @@ async function create(root, _route, ctx) {
 
     if (!title) { err.textContent = 'Write a question.'; return; }
     if (options.length < 2) { err.textContent = 'Add at least two choices.'; return; }
+    if (options.length > CONFIG.MAX_OPTIONS) { err.textContent = `At most ${CONFIG.MAX_OPTIONS} choices.`; return; }
     if (new Set(options.map((o) => o.toLowerCase())).size !== options.length) { err.textContent = 'Each choice must be different.'; return; }
     if (eligibility === 'list') {
       const bad = emails.filter((m) => !m.endsWith('@' + CONFIG.EMAIL_DOMAIN));
@@ -566,6 +536,7 @@ async function poll(root, route, ctx) {
       dialog.close();
       let msg = errorMessage(err);
       if (err instanceof ApiError && err.code === 'NULLIFIER_USED') msg = 'A ballot from you is already counted in this poll. Each person votes once.';
+      if (err instanceof ApiError && err.code === 'ROOT_MISMATCH') msg = 'This poll’s voter list changed. Reload the page and try again.';
       if (err instanceof NotEligibleError) msg = 'You are not on the voter list for this poll. The list was locked when the poll opened.';
       $(root, '#ballot-error').textContent = msg;
     }
@@ -637,7 +608,7 @@ async function results(root, route, ctx) {
 async function key(root, _route, ctx) {
   const pk = keystore.getPublicKey();
   const server = ctx.state.me?.pubkey;
-  const matches = pk && server && pk === server;
+  const matches = samePublicKey(pk, server);
 
   root.innerHTML = `
     <section class="narrow">
@@ -692,24 +663,50 @@ async function how(root) {
   root.innerHTML = `
     <section class="narrow how">
       <h1>How your vote stays anonymous</h1>
-      <p class="lede">Three steps, all done by your browser. The cryptography runs on your own computer, so your secret key never travels anywhere.</p>
+      <p class="lede">Five steps. The first four happen in your browser, so your secret key never leaves your computer. The server only checks the result.</p>
       <ol class="how-steps">
         <li>
           <h3>You get a secret key</h3>
-          <p>Your browser makes a random secret and locks it with your password. Only a scrambled public version, called a public key, is sent to the server along with your email. That is how the server knows you are a real Davidson person with one key.</p>
+          <p>Your browser picks a random secret key and locks it in this browser with your password. From it, the browser computes a public key and sends only that, with your email, to the server. Each email can register one key.</p>
         </li>
         <li>
-          <h3>Each poll has a locked voter list</h3>
-          <p>When a poll opens, every eligible public key goes into a Merkle tree, and its single summary number, the root, is published. The list cannot change after that.</p>
+          <h3>The voter list is locked when a poll opens</h3>
+          <p>When the creator opens a poll, the server puts every eligible public key into a Merkle tree and publishes its root: one number that stands for the whole list. Nobody can be added or removed after that.</p>
         </li>
         <li>
-          <h3>You prove, without saying who you are</h3>
-          <p>Your browser builds a zero-knowledge proof: “my key is somewhere in this list, and here is my one-time code for this poll.” The server checks the proof and the code. The same person always produces the same code for the same poll, so a second ballot is refused. The code cannot be traced back to a key.</p>
+          <h3>You seal your choice</h3>
+          <p>Your browser mixes your choice with a random number into a commitment. Think of a sealed envelope with a fingerprint on the outside: the fingerprint is fixed, but it does not show what is inside.</p>
+        </li>
+        <li>
+          <h3>You prove you may vote, without saying who you are</h3>
+          <p>Your browser makes a zero-knowledge proof of three facts: you hold the secret key of one of the keys on the locked list; your one-time code for this poll comes from that key; and the sealed envelope holds a valid choice. The proof shows that these are true without revealing any of them.</p>
+        </li>
+        <li>
+          <h3>The server checks and counts</h3>
+          <p>Your ballot is sent without your login cookie, so the server cannot tell which account sent it. It checks the proof, that the proof uses this poll’s locked list, that your choice opens the sealed envelope, and that the one-time code is new. Then it counts your choice.</p>
         </li>
       </ol>
-      <div class="notice">
-        <strong>What this does not hide.</strong> The server knows who registered, and could see the network address a ballot came from. For a class project we trust the site’s own code; a real election would publish it for review.
+
+      <h2>Who knows what</h2>
+      <div class="knows">
+        <div class="card">
+          <h3>The server knows</h3>
+          <ul>
+            <li>Your email and your public key</li>
+            <li>Which public keys are on each poll’s list</li>
+            <li>Every ballot’s choice and one-time code</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>The server never learns</h3>
+          <ul>
+            <li>Your secret key or your password</li>
+            <li>Which public key cast which ballot</li>
+            <li>Which ballot is yours</li>
+          </ul>
+        </div>
       </div>
+
     </section>`;
 }
 

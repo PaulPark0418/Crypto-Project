@@ -1,21 +1,31 @@
 {
-  "name": "zk-firstexamples",
+  "name": "wildcat-zeropoll",
   "version": "1.0.0",
-  "description": "ZK First Examples",
+  "description": "Anonymous one-person-one-vote polls with Circom/Groth16 (CSC 354 project)",
   "license": "ISC",
-  "author": "Hammurabi Mendes",
   "type": "commonjs",
-  "main": "index.mjs",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node backend/server.mjs",
+    "zk:compile": "circom circuits/Voting.circom --r1cs --wasm --sym -o build",
+    "zk:setup": "node scripts/zk-setup.mjs",
+    "test:merkle": "node backend/tests/verifier-merkle.mjs",
+    "test:compat": "node backend/tests/test-compat.mjs",
+    "test:witness": "node backend/tests/test-voting-witness.mjs",
+    "test:invalid": "node backend/tests/test-voting-invalid.mjs",
+    "test:e2e": "node backend/tests/test-e2e.mjs"
+  },
+  "engines": {
+    "node": ">=20"
   },
   "dependencies": {
-    "circom": "^0.5.46",
+    "@noble/ciphers": "^2.0.0",
+    "@noble/curves": "^2.0.0",
+    "@noble/hashes": "^2.0.0",
+    "better-sqlite3": "^13.0.3",
     "circomlib": "^2.0.5",
     "circomlibjs": "^0.1.7",
-    "commander": "^15.0.0",
-    "ffjavascript": "^0.3.1",
-    "snarkjs": "^0.7.6",
-    "starkjs": "^1.0.0"
+    "express": "^4.21.2",
+    "poseidon-lite": "^0.3.0",
+    "snarkjs": "^0.7.5"
   }
 }

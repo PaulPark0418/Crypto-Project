@@ -3,35 +3,36 @@
 // change it only after the whole team agrees.
 
 export const CONFIG = {
-  // Demo mode uses an in-browser fake server (api.mock.js) and a fake prover,
-  // so the site can be clicked through before the backend and circuit exist.
-  // Turn it on with ?demo in the URL or window.ZKVOTE_DEMO = true in index.html.
-  DEMO: window.ZKVOTE_DEMO === true || new URLSearchParams(location.search).has('demo'),
-
   API_BASE: '/api',
   EMAIL_DOMAIN: 'davidson.edu',
+
+  // SHARED (circuit): Voting(10, 10) accepts votes 0..9, so up to 10 choices.
+  MAX_OPTIONS: 10,
 
   // Password that encrypts the private key in this browser.
   MIN_PASSWORD_LENGTH: 12,
   // scrypt cost: 2^16 is about 64 MB of RAM and well under a second on a laptop.
   SCRYPT: { N: 2 ** 16, r: 8, p: 1, dkLen: 32 },
 
-  // SHARED (circuit owner): precompiled circuit files, served from /zk.
-  CIRCUIT: { wasm: 'zk/vote.wasm', zkey: 'zk/vote_final.zkey' },
+  // SHARED (circuit): files produced by `npm run zk:setup`, served by Express at /zk.
+  CIRCUIT: { wasm: 'zk/Voting.wasm', zkey: 'zk/Voting_final.zkey' },
   SNARKJS_URL: 'https://cdn.jsdelivr.net/npm/snarkjs@0.7.5/build/snarkjs.min.js',
 
   // SHARED: index of each value inside publicSignals.
-  // snarkjs puts circuit outputs first, then public inputs in the order the
-  // circuit declares them: component main {public [root, pollId, choice]}.
-  SIGNALS: { nullifier: 0, root: 1, pollId: 2, choice: 3 },
+  // Voting.circom has no outputs; its public inputs are declared as
+  // component main {public [merkleRoot, electionId, nullifier, ballotCommitment]}.
+  SIGNALS: { merkleRoot: 0, electionId: 1, nullifier: 2, ballotCommitment: 3 },
 
-  // SHARED: circuit input names. They must match the signal names in vote.circom.
+  // SHARED: circuit input names. They must match the signal names in Voting.circom.
   INPUTS: {
-    sk: 'sk',
-    pathElements: 'pathElements',
-    pathIndices: 'pathIndices',
-    root: 'root',
-    pollId: 'pollId',
-    choice: 'choice',
+    merkleRoot: 'merkleRoot',
+    electionId: 'electionId',
+    nullifier: 'nullifier',
+    ballotCommitment: 'ballotCommitment',
+    privateKey: 'privateKey',
+    merklePathElements: 'merklePathElements',
+    merklePathIndices: 'merklePathIndices',
+    vote: 'vote',
+    ballotSalt: 'ballotSalt',
   },
 };

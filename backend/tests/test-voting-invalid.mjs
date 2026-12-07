@@ -228,9 +228,15 @@ async function main() {
             })
         },
         {
-            name: "Invalid vote (vote = 4)",
+            name: "Invalid vote (vote = 10, max is 9)",
             input: modifiedInput({
-                vote: "4"
+                vote: "10"
+            })
+        },
+        {
+            name: "Invalid vote (wraps around the field: p - 1)",
+            input: modifiedInput({
+                vote: "21888242871839275222246405745257275088548364400416034343698204186575808495616"
             })
         },
         {

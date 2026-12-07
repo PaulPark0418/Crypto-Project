@@ -1,7 +1,9 @@
 // The voter's identity, kept only in this browser.
 //
-//   sk  private key: a random field element. Never leaves the browser.
-//   pk  public key:  Poseidon(sk). Sent to the server once, at registration.
+//   sk  private key: random scalar below the Baby Jubjub subgroup order.
+//       Never leaves the browser.
+//   pk  public key:  { x, y } = sk * Base8 on Baby Jubjub (same as the circuit's
+//       BabyPbk). Sent to the server once, at registration.
 //
 // sk is stored encrypted with AES-256-GCM under a key derived from the user's
 // password with scrypt. It is decrypted only inside withSecretKey(), and the
@@ -10,11 +12,13 @@
 import { scryptAsync } from '@noble/hashes/scrypt.js';
 import { randomBytes, bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { gcm } from '@noble/ciphers/aes.js';
-import { poseidon1 } from 'poseidon-lite';
 import { CONFIG } from '../config.js';
-import { bytesToBigInt, bigIntToBytes, randomFieldElement } from './field.js';
+import { bytesToBigInt, bigIntToBytes, randomPrivateKey } from './field.js';
+import { derivePublicKey, samePublicKey } from './babyjub.js';
 
-const STORAGE_KEY = 'zkvote.identity.v1';
+// v2: Baby Jubjub keys. (v1 keys from the first prototype used Poseidon(sk) and
+// cannot vote with the real circuit, so they are simply ignored.)
+const STORAGE_KEY = 'zkvote.identity.v2';
 const encoder = new TextEncoder();
 
 export class WrongPasswordError extends Error {
@@ -31,7 +35,7 @@ export function checkPassword(password) {
 
 // AAD binds the ciphertext to its public key, so blobs cannot be swapped.
 function aad(pk) {
-  return encoder.encode(`zkvote-identity-v1:${pk}`);
+  return encoder.encode(`zkvote-identity-v2:${pk.x}:${pk.y}`);
 }
 
 async function deriveKey(password, salt, params, onProgress) {
@@ -55,7 +59,7 @@ export function hasIdentity() {
   return readBlob() !== null;
 }
 
-// The public key as a decimal string (the format snarkjs and the server use).
+// The public key { x, y } as decimal strings, or null.
 export function getPublicKey() {
   return readBlob()?.pk ?? null;
 }
@@ -67,8 +71,8 @@ export function getCreatedAt() {
 // Makes a new key pair, encrypts sk, and stores it. Returns only pk.
 export async function createIdentity(password, onProgress) {
   checkPassword(password);
-  const sk = randomFieldElement(randomBytes);
-  const pk = poseidon1([sk]).toString();
+  const sk = randomPrivateKey(randomBytes);
+  const pk = derivePublicKey(sk);
   const skBytes = bigIntToBytes(sk);
   const salt = randomBytes(16);
   const nonce = randomBytes(12);
@@ -76,7 +80,7 @@ export async function createIdentity(password, onProgress) {
   try {
     const ct = gcm(key, nonce, aad(pk)).encrypt(skBytes);
     writeBlob({
-      v: 1,
+      v: 2,
       pk,
       kdf: { name: 'scrypt', N: CONFIG.SCRYPT.N, r: CONFIG.SCRYPT.r, p: CONFIG.SCRYPT.p },
       salt: bytesToHex(salt),
@@ -113,7 +117,7 @@ async function unlockBlob(blob, password, fn, onProgress) {
   }
   try {
     const sk = bytesToBigInt(skBytes);
-    if (poseidon1([sk]).toString() !== blob.pk) throw new Error('Stored key is corrupted.');
+    if (!samePublicKey(derivePublicKey(sk), blob.pk)) throw new Error('Stored key is corrupted.');
     return await fn(sk);
   } finally {
     skBytes.fill(0);
@@ -135,7 +139,7 @@ export async function importBackup(json, password) {
   } catch {
     throw new Error('That is not a valid backup.');
   }
-  if (blob?.v !== 1 || !blob.pk || !blob.ct) throw new Error('That is not a valid backup.');
+  if (blob?.v !== 2 || !blob.pk?.x || !blob.pk?.y || !blob.ct) throw new Error('That is not a valid backup.');
   await unlockBlob(blob, password, async () => true);
   writeBlob(blob);
   return { pk: blob.pk };
