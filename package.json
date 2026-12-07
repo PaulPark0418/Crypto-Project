@@ -15,7 +15,7 @@
     "test:e2e": "node backend/tests/test-e2e.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": "22.x"
   },
   "dependencies": {
     "@noble/ciphers": "^2.0.0",
