@@ -1,11 +1,12 @@
 // Poseidon Merkle tree, matching the circuit's MerkleTreeInclusionProof.
 //
 // SHARED conventions (frontend, backend and circuit must all agree):
-//   leaf          = pk (a field element, as a decimal string on the wire)
+//   leaf          = Poseidon(pk.x, pk.y)  (see babyjub.js; decimal string on the wire)
 //   empty leaf    = 0
 //   parent        = Poseidon(left, right)
 //   pathIndices[i] = 0 if the current node is the LEFT child at level i, 1 if RIGHT
-//   leaves are ordered by leaf_index, from the poll_members table
+//   leaves are ordered by leaf_index, from the voters table
+//   (backend/poseidon-merkle.mjs builds the identical tree with circomlibjs)
 //
 // The backend can import this same file in Node to compute roots.
 

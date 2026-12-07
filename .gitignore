@@ -1,0 +1,6 @@
+node_modules/
+backend/voting.db
+backend/voting.db-*
+build/pot_*.ptau
+build/Voting_0000.zkey
+.DS_Store

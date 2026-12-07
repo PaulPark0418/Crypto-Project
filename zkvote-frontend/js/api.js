@@ -6,6 +6,7 @@
 //   NULLIFIER_USED  409  this voter already voted in this poll
 //   BAD_PROOF       400  proof did not verify
 //   ROOT_MISMATCH   400  proof was made against a different voter list
+//   BAD_BALLOT      400  { vote, salt } does not open publicSignals[ballotCommitment]
 //   POLL_CLOSED     403  poll is not open
 
 import { CONFIG } from './config.js';
@@ -31,19 +32,20 @@ async function request(path, { method = 'GET', body, credentials = 'same-origin'
   return data;
 }
 
-export const realApi = {
-  // → { email, pubkey | null }   or 401 when not signed in
+export const api = {
+  // → { email, pubkey: { x, y } | null }   or 401 when not signed in
   me: () => request('/auth/me'),
 
   // → { ok: true }   server emails a 6-digit code
   requestCode: (email) => request('/auth/request-code', { method: 'POST', body: { email } }),
 
-  // → { email, pubkey | null }   sets the session cookie
+  // → { email, pubkey: { x, y } | null }   sets the session cookie
   verifyCode: (email, code) => request('/auth/verify', { method: 'POST', body: { email, code } }),
 
   logout: () => request('/auth/logout', { method: 'POST' }),
 
-  // Needs session. → { ok: true }. Server rejects if this email already has a pubkey.
+  // Needs session. pubkey = { x, y } (Baby Jubjub point, decimal strings).
+  // → { ok: true }. 409 HAS_KEY if this email already has a different key.
   registerIdentity: (pubkey) => request('/identity', { method: 'POST', body: { pubkey } }),
 
   // → [{ id, title, status: 'draft'|'open'|'closed', closesAt, ballotCount, memberCount, isCreator }]
@@ -62,14 +64,15 @@ export const realApi = {
   // Creator only. → { ok: true }
   closePoll: (id) => request(`/polls/${id}/close`, { method: 'POST' }),
 
-  // → { root, depth, leaves: string[] }   leaves in leaf_index order
+  // → { root, depth, leaves: string[] }   leaves = Poseidon(pk.x, pk.y), in leaf_index order
   getTree: (id) => request(`/polls/${id}/tree`),
 
   // IMPORTANT: credentials 'omit'. The session cookie must never travel with
   // a ballot, or the server could link the vote to the signed-in person.
-  // → { ok: true }
-  submitVote: (id, { proof, publicSignals }) =>
-    request(`/polls/${id}/vote`, { method: 'POST', body: { proof, publicSignals }, credentials: 'omit' }),
+  // body: { proof, publicSignals: [merkleRoot, electionId, nullifier, ballotCommitment],
+  //         ballot: { vote, salt } }  → { ok: true }
+  submitVote: (id, { proof, publicSignals, ballot }) =>
+    request(`/polls/${id}/vote`, { method: 'POST', body: { proof, publicSignals, ballot }, credentials: 'omit' }),
 
   // → { counts: number[], total, ballots: [{ nullifier, choice }] }
   getResults: (id) => request(`/polls/${id}/results`),

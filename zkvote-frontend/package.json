@@ -1,0 +1,4 @@
+{
+  "//": "Marks this folder as ES modules so Node (backend, tests) can import the shared crypto files. Browsers ignore this file.",
+  "type": "module"
+}

@@ -1,8 +1,7 @@
 // App entry: header, routing and the guards that decide which page you see.
 // Routes use plain hash names: #home, #signin, #setup, #new, #poll-3, #results-3, #key, #how
 
-import { CONFIG } from './config.js';
-import { api } from './api-client.js';
+import { api } from './api.js';
 import * as keystore from './crypto/keystore.js';
 import { views } from './views.js';
 import { esc, errorMessage } from './ui.js';
@@ -60,21 +59,7 @@ async function route() {
   window.scrollTo(0, 0);
 }
 
-function demoBanner() {
-  if (!CONFIG.DEMO) return;
-  const bar = document.getElementById('demo-bar');
-  bar.hidden = false;
-  bar.querySelector('#demo-reset').addEventListener('click', async () => {
-    api.reset();
-    keystore.deleteIdentity();
-    try { localStorage.removeItem('zkvote.voted.v1'); } catch { /* ignore */ }
-    await refreshMe();
-    go('signin');
-  });
-}
-
 window.addEventListener('hashchange', route);
-demoBanner();
 refreshMe().then(route, (err) => {
   app.innerHTML = `<section class="narrow card"><h1>Can’t reach the server</h1><p>${esc(errorMessage(err))}</p></section>`;
 });
