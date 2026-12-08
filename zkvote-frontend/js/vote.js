@@ -36,6 +36,35 @@ export function votedReceipt(pollId) {
   }
 }
 
+function forgetVote(pollId) {
+  try {
+    const all = JSON.parse(localStorage.getItem(VOTED_KEY) || '{}');
+    delete all[pollId];
+    localStorage.setItem(VOTED_KEY, JSON.stringify(all));
+  } catch { /* storage unavailable */ }
+}
+
+// The local note is keyed only by poll number, and numbers can repeat (for
+// example after the database is reset). So a note only counts if its receipt
+// code (nullifier) is really in this poll's public ballot log; otherwise it
+// belongs to an older poll with the same number and is deleted.
+export async function checkedReceipt(api, poll) {
+  const receipt = votedReceipt(poll.id);
+  if (!receipt) return null;
+  if (poll.status === 'draft' || poll.ballotCount === 0) {
+    forgetVote(poll.id);
+    return null;
+  }
+  try {
+    const { ballots } = await api.getResults(poll.id);
+    if (ballots.some((b) => b.nullifier === receipt.nullifier)) return receipt;
+    forgetVote(poll.id);
+    return null;
+  } catch {
+    return receipt; // network trouble: keep the note, the server still blocks double votes
+  }
+}
+
 function rememberVote(pollId, nullifier) {
   try {
     const all = JSON.parse(localStorage.getItem(VOTED_KEY) || '{}');

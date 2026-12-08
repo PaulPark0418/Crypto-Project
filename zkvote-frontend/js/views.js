@@ -6,7 +6,7 @@ import { ApiError } from './api.js';
 import * as keystore from './crypto/keystore.js';
 import { fingerprint } from './crypto/field.js';
 import { samePublicKey } from './crypto/babyjub.js';
-import { castVote, votedReceipt, NotEligibleError } from './vote.js';
+import { castVote, checkedReceipt, votedReceipt, NotEligibleError } from './vote.js';
 import { esc, relativeTime, statusChip, errorMessage, copyText, plural } from './ui.js';
 
 const $ = (root, sel) => root.querySelector(sel);
@@ -246,8 +246,8 @@ function restoreScreen(root, ctx) {
 
 /* ---------- Home: poll list ---------- */
 
-function pollRow(p) {
-  const receipt = votedReceipt(p.id);
+function pollRow(p, receipts) {
+  const receipt = receipts.get(p.id);
   const when = p.status === 'closed' ? `closed ${relativeTime(p.closesAt)}` : p.closesAt ? `closes ${relativeTime(p.closesAt)}` : '';
   const meta = [plural(p.memberCount, 'voter'), plural(p.ballotCount, 'ballot'), when].filter(Boolean).join(' · ');
   const target = p.status === 'closed' ? `results-${p.id}` : `poll-${p.id}`;
@@ -264,13 +264,15 @@ function pollRow(p) {
 
 async function home(root, _route, ctx) {
   const polls = await ctx.api.listPolls();
+  // Only polls this browser has a note for are checked against their ballot log
+  const receipts = new Map(await Promise.all(polls.map(async (p) => [p.id, await checkedReceipt(ctx.api, p)])));
   const open = polls.filter((p) => p.status === 'open');
   const drafts = polls.filter((p) => p.status === 'draft' && p.isCreator);
   const closed = polls.filter((p) => p.status === 'closed');
   const group = (title, list, empty) => `
     <section class="group">
       <h2>${title}</h2>
-      ${list.length ? `<div class="poll-list">${list.map(pollRow).join('')}</div>` : `<p class="empty">${empty}</p>`}
+      ${list.length ? `<div class="poll-list">${list.map((p) => pollRow(p, receipts)).join('')}</div>` : `<p class="empty">${empty}</p>`}
     </section>`;
 
   root.innerHTML = `
@@ -411,7 +413,7 @@ function ballotHeader(p) {
 async function poll(root, route, ctx) {
   const p = await ctx.api.getPoll(route.id);
   if (p.status === 'closed') return ctx.go(`results-${p.id}`);
-  const receipt = votedReceipt(p.id);
+  const receipt = await checkedReceipt(ctx.api, p);
 
   if (p.status === 'draft') {
     root.innerHTML = `
