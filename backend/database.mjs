@@ -16,12 +16,22 @@ if (!DB_URL) {
     process.exit(1)
 }
 
+// MySQL 8 logs in with caching_sha2_password, which needs the server's RSA key.
+// Fetching that key without TLS is only safe on a network nobody else can sit on:
+// Railway's private network (*.railway.internal) between our two services.
+// Anywhere else (e.g. the public proxy URL from your laptop) it stays off unless
+// you opt in with MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true.
+const DB_HOST = new URL(DB_URL).hostname
+const allowPublicKeyRetrieval = DB_HOST.endsWith('.railway.internal')
+    || process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL === 'true'
+
 // Connection pool: each query borrows a connection and gives it back.
 // mysql2 returns BIGINT and COUNT(*) as JS numbers (values here stay far below 2^53).
 export const pool = mysql.createPool({
     uri: DB_URL,
     connectionLimit: 10,
     waitForConnections: true,
+    allowPublicKeyRetrieval,
 })
 
 // Rows of a query: await q('SELECT ... WHERE id = ?', [id])

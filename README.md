@@ -10,6 +10,8 @@ The data lives in **MySQL**. The server reads its address from `MYSQL_URL`
 (format `mysql://user:password@host:3306/database`) and creates the tables itself.
 Locally you can use your own MySQL, or Railway's MySQL through its **public** URL
 (MySQL service → Variables → `MYSQL_PUBLIC_URL`; this is the live data, so be careful).
+With the public URL, also set `MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true` (MySQL 8 login over a non-TLS link;
+only do this on a network you trust). On Railway itself (`*.railway.internal`) this is automatic.
 
 ```bash
 npm install                 # first time (also refreshes package-lock.json)
