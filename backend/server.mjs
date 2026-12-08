@@ -6,6 +6,8 @@
 // Sign-in codes are emailed through Brevo when BREVO_API_KEY and MAIL_FROM are
 // set (see README "Deploy to Railway"). Without them (local testing), codes are
 // printed in this console instead.
+//
+// Data lives in MySQL: set MYSQL_URL (see backend/database.mjs).
 
 import express from 'express'
 import fs from 'node:fs'
@@ -14,7 +16,7 @@ import crypto from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { groth16 } from 'snarkjs'
 
-import db from './database.mjs'
+import { initDatabase, q, one, tx, isDuplicate } from './database.mjs'
 import { PoseidonMerkleTree, createPoseidonHasher } from './poseidon-merkle.mjs'
 
 // --------------------------------------------------
@@ -56,6 +58,9 @@ if (fs.existsSync(VKEY_PATH)) {
 
 // Poseidon from circomlibjs (same as the circuit)
 const hasher = await createPoseidonHasher()
+
+// Create missing tables before taking requests
+await initDatabase()
 
 // --------------------------------------------------
 // HELPERS
@@ -113,48 +118,95 @@ function publicKeyOf(user) {
     return user.pk_x ? { x: user.pk_x, y: user.pk_y } : null
 }
 
-function currentUser(req) {
+// Express 4 does not catch errors thrown by async handlers: pass them on
+// to the error handler at the bottom instead of crashing the request.
+const route = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next)
+
+async function currentUser(req) {
     const token = parseCookies(req)[SESSION_COOKIE]
     if (!token) return null
-    return db.prepare(`
+    return one(`
         SELECT u.* FROM sessions s JOIN users u ON u.user_id = s.user_id
         WHERE s.token_hash = ? AND s.expires_at > ?
-    `).get(sha256(token), Date.now()) || null
+    `, [sha256(token), Date.now()])
 }
 
-function requireUser(req, res, next) {
-    const user = currentUser(req)
+const requireUser = route(async (req, res, next) => {
+    const user = await currentUser(req)
     if (!user) return fail(res, 401, 'UNAUTHENTICATED', 'Please sign in.')
     req.user = user
     next()
-}
+})
 
 // Closes elections whose time has passed, then returns the fresh row
-function loadElection(id) {
+async function loadElection(id) {
     const electionId = Number(id)
     if (!Number.isInteger(electionId) || electionId < 1) return null
-    let election = db.prepare('SELECT * FROM elections WHERE election_id = ?').get(electionId)
+    const election = await one('SELECT * FROM elections WHERE election_id = ?', [electionId])
     if (election && election.status === 'open' && election.closes_at && Date.parse(election.closes_at) <= Date.now()) {
-        db.prepare(`UPDATE elections SET status = 'closed' WHERE election_id = ?`).run(electionId)
-        election = { ...election, status: 'closed' }
+        await q(`UPDATE elections SET status = 'closed' WHERE election_id = ?`, [electionId])
+        return { ...election, status: 'closed' }
     }
-    return election || null
+    return election
 }
 
-// Users with a registered key who may vote in this election (used while it is a draft)
-function eligibleUsers(election) {
-    const all = db.prepare('SELECT * FROM users WHERE pk_x IS NOT NULL ORDER BY user_id').all()
+// Users with a registered key who may vote in this election
+async function eligibleUsers(election, conn) {
+    const all = await q('SELECT * FROM users WHERE pk_x IS NOT NULL ORDER BY user_id', [], conn)
     if (election.eligibility === 'all') return all
     const allowed = new Set(JSON.parse(election.eligible_emails))
     return all.filter((u) => allowed.has(u.email))
 }
 
+// Adds every eligible user with a key who is not yet in this election's tree,
+// then saves the new root. Used when a poll opens AND whenever someone
+// registers a key while a poll is open, so late sign-ups can still vote.
+// Leaves are only appended (never moved or removed), so every older root
+// stays a valid subset and is kept in election_roots.
+// Must run inside tx(); the row lock serialises concurrent updates.
+async function syncVoters(conn, electionId) {
+    const e = await one('SELECT * FROM elections WHERE election_id = ? FOR UPDATE', [electionId], conn)
+    if (!e || e.status === 'closed') return { added: 0, root: e?.merkle_root ?? null }
+
+    const current = await q('SELECT pk_x, pk_y FROM voters WHERE election_id = ? ORDER BY leaf_index', [electionId], conn)
+    const inTree = new Set(current.map((v) => `${v.pk_x},${v.pk_y}`))
+    const missing = (await eligibleUsers(e, conn)).filter((u) => !inTree.has(`${u.pk_x},${u.pk_y}`))
+    const room = 2 ** DEPTH - current.length
+    if (missing.length > room) console.warn(`[tree] election ${electionId} is full; ${missing.length - room} voter(s) left out`)
+    const toAdd = missing.slice(0, Math.max(room, 0))
+    if (toAdd.length === 0 && e.merkle_root) return { added: 0, root: e.merkle_root }
+
+    // Rebuild the tree with the old leaves first, in the same order, then the new ones
+    const all = [...current, ...toAdd]
+    const tree = new PoseidonMerkleTree(DEPTH, hasher)
+    for (const v of all) tree.append({ x: v.pk_x, y: v.pk_y })
+    tree.finalize()
+    const root = tree.getRoot().toString()
+
+    for (let i = current.length; i < all.length; i++) {
+        await q('INSERT INTO voters (election_id, leaf_index, pk_x, pk_y, leaf) VALUES (?, ?, ?, ?, ?)',
+            [electionId, i, all[i].pk_x, all[i].pk_y, tree.leaves[i].toString()], conn)
+    }
+    await q('UPDATE elections SET merkle_root = ? WHERE election_id = ?', [root, electionId], conn)
+    await q('INSERT IGNORE INTO election_roots (election_id, root) VALUES (?, ?)', [electionId, root], conn)
+    return { added: toAdd.length, root }
+}
+
+// Brings every open election's tree up to date (after a key registration, and at startup)
+async function syncOpenElections() {
+    const open = await q(`SELECT election_id FROM elections WHERE status = 'open' ORDER BY election_id`)
+    for (const { election_id } of open) {
+        const { added } = await tx((conn) => syncVoters(conn, election_id))
+        if (added) console.log(`[tree] election ${election_id}: added ${added} voter(s)`)
+    }
+}
+
 // Shape that zkvote-frontend/js/api.js expects for a poll
-function pollSummary(e, user) {
+async function pollSummary(e, user) {
     const memberCount = e.status === 'draft'
-        ? eligibleUsers(e).length
-        : db.prepare('SELECT COUNT(*) AS n FROM voters WHERE election_id = ?').get(e.election_id).n
-    const ballotCount = db.prepare('SELECT COUNT(*) AS n FROM ballots WHERE election_id = ?').get(e.election_id).n
+        ? (await eligibleUsers(e)).length
+        : Number((await one('SELECT COUNT(*) AS n FROM voters WHERE election_id = ?', [e.election_id])).n)
+    const ballotCount = Number((await one('SELECT COUNT(*) AS n FROM ballots WHERE election_id = ?', [e.election_id])).n)
     return {
         id: e.election_id,
         title: e.election_name,
@@ -196,72 +248,73 @@ const api = express.Router()
 // SIGN IN (email code → session cookie)
 // --------------------------------------------------
 
-api.post('/auth/request-code', async (req, res) => {
+api.post('/auth/request-code', route(async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase()
     if (!/^[^@\s]+@[^@\s]+$/.test(email) || !email.endsWith('@' + EMAIL_DOMAIN)) {
         return fail(res, 400, 'BAD_EMAIL', `Use your @${EMAIL_DOMAIN} email.`)
     }
     // Cooldown: protects the inbox and the daily email quota
-    const previous = db.prepare('SELECT expires_at FROM login_codes WHERE email = ?').get(email)
-    if (previous && Date.now() - (previous.expires_at - CODE_MS) < CODE_COOLDOWN_MS) {
+    const previous = await one('SELECT expires_at FROM login_codes WHERE email = ?', [email])
+    if (previous && Date.now() - (Number(previous.expires_at) - CODE_MS) < CODE_COOLDOWN_MS) {
         return fail(res, 429, 'TOO_SOON', 'A code was just sent. Check your inbox (and spam), or try again in a minute.')
     }
     const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0')
-    db.prepare(`
+    const codeHash = sha256(`${email}:${code}`)
+    const expiresAt = Date.now() + CODE_MS
+    await q(`
         INSERT INTO login_codes (email, code_hash, expires_at, attempts) VALUES (?, ?, ?, 0)
-        ON CONFLICT(email) DO UPDATE SET code_hash = excluded.code_hash,
-            expires_at = excluded.expires_at, attempts = 0
-    `).run(email, sha256(`${email}:${code}`), Date.now() + CODE_MS)
+        ON DUPLICATE KEY UPDATE code_hash = ?, expires_at = ?, attempts = 0
+    `, [email, codeHash, expiresAt, codeHash, expiresAt])
 
     try {
         await sendLoginCode(email, code)
     } catch (error) {
         console.error('[email]', error.message)
-        db.prepare('DELETE FROM login_codes WHERE email = ?').run(email)
+        await q('DELETE FROM login_codes WHERE email = ?', [email])
         return fail(res, 502, 'EMAIL_FAILED', 'We could not send the email. Try again in a moment.')
     }
     res.json({ ok: true })
-})
+}))
 
-api.post('/auth/verify', (req, res) => {
+api.post('/auth/verify', route(async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase()
     const code = String(req.body?.code || '').trim()
-    const row = db.prepare('SELECT * FROM login_codes WHERE email = ?').get(email)
-    if (!row || row.expires_at < Date.now() || row.attempts >= 5) {
+    const row = await one('SELECT * FROM login_codes WHERE email = ?', [email])
+    if (!row || Number(row.expires_at) < Date.now() || row.attempts >= 5) {
         return fail(res, 400, 'BAD_CODE', 'That code has expired. Ask for a new one.')
     }
     const ok = crypto.timingSafeEqual(Buffer.from(sha256(`${email}:${code}`)), Buffer.from(row.code_hash))
     if (!ok) {
-        db.prepare('UPDATE login_codes SET attempts = attempts + 1 WHERE email = ?').run(email)
+        await q('UPDATE login_codes SET attempts = attempts + 1 WHERE email = ?', [email])
         return fail(res, 400, 'BAD_CODE', 'That code is not right.')
     }
-    db.prepare('DELETE FROM login_codes WHERE email = ?').run(email)
-    db.prepare('INSERT OR IGNORE INTO users (email) VALUES (?)').run(email)
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email)
+    await q('DELETE FROM login_codes WHERE email = ?', [email])
+    await q('INSERT IGNORE INTO users (email) VALUES (?)', [email])
+    const user = await one('SELECT * FROM users WHERE email = ?', [email])
 
     const token = crypto.randomBytes(32).toString('hex')
-    db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)')
-        .run(sha256(token), user.user_id, Date.now() + SESSION_MS)
+    await q('INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)',
+        [sha256(token), user.user_id, Date.now() + SESSION_MS])
     res.setHeader('Set-Cookie', sessionCookie(req, token, SESSION_MS / 1000))
     res.json({ email: user.email, pubkey: publicKeyOf(user) })
-})
+}))
 
 api.get('/auth/me', requireUser, (req, res) => {
     res.json({ email: req.user.email, pubkey: publicKeyOf(req.user) })
 })
 
-api.post('/auth/logout', (req, res) => {
+api.post('/auth/logout', route(async (req, res) => {
     const token = parseCookies(req)[SESSION_COOKIE]
-    if (token) db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256(token))
+    if (token) await q('DELETE FROM sessions WHERE token_hash = ?', [sha256(token)])
     res.setHeader('Set-Cookie', sessionCookie(req, '', 0))
     res.json({ ok: true })
-})
+}))
 
 // --------------------------------------------------
 // REGISTER PUBLIC KEY (one per email = first defence of one person, one vote)
 // --------------------------------------------------
 
-api.post('/identity', requireUser, (req, res) => {
+api.post('/identity', requireUser, route(async (req, res) => {
     const pk = req.body?.pubkey
     if (!pk || !isFieldString(pk.x) || !isFieldString(pk.y)) {
         return fail(res, 400, 'BAD_KEY', 'Public key must be { x, y } as decimal strings.')
@@ -271,29 +324,31 @@ api.post('/identity', requireUser, (req, res) => {
         return fail(res, 409, 'HAS_KEY', 'This account already has a voting key.')
     }
     try {
-        db.prepare('UPDATE users SET pk_x = ?, pk_y = ? WHERE user_id = ?').run(pk.x, pk.y, req.user.user_id)
+        await q('UPDATE users SET pk_x = ?, pk_y = ? WHERE user_id = ?', [pk.x, pk.y, req.user.user_id])
     } catch (error) {
-        if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
-            return fail(res, 409, 'KEY_TAKEN', 'That key belongs to another account.')
-        }
+        if (isDuplicate(error)) return fail(res, 409, 'KEY_TAKEN', 'That key belongs to another account.')
         throw error
     }
+    // Join every open poll this person is eligible for (late sign-ups can vote too)
+    await syncOpenElections()
     res.json({ ok: true })
-})
+}))
 
 // --------------------------------------------------
 // POLLS (= elections)
 // --------------------------------------------------
 
-api.get('/polls', requireUser, (req, res) => {
-    const rows = db.prepare(`
-        SELECT * FROM elections WHERE status != 'draft' OR creator_id = ?
+api.get('/polls', requireUser, route(async (req, res) => {
+    const rows = await q(`
+        SELECT election_id FROM elections WHERE status != 'draft' OR creator_id = ?
         ORDER BY election_id DESC
-    `).all(req.user.user_id)
-    res.json(rows.map((e) => pollSummary(loadElection(e.election_id), req.user)))
-})
+    `, [req.user.user_id])
+    const polls = []
+    for (const r of rows) polls.push(await pollSummary(await loadElection(r.election_id), req.user))
+    res.json(polls)
+}))
 
-api.post('/polls', requireUser, (req, res) => {
+api.post('/polls', requireUser, route(async (req, res) => {
     const b = req.body || {}
     const title = String(b.title || '').trim()
     const description = String(b.description || '').trim()
@@ -315,67 +370,60 @@ api.post('/polls', requireUser, (req, res) => {
         return fail(res, 400, 'BAD_POLL', 'Pick a closing time in the future.')
     }
 
-    const info = db.prepare(`
+    const info = await q(`
         INSERT INTO elections (election_name, description, options, creator_id, eligibility, eligible_emails, closes_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(title, description, JSON.stringify(options), req.user.user_id, eligibility,
-        JSON.stringify(emails), new Date(b.closesAt).toISOString())
-    res.status(201).json({ id: Number(info.lastInsertRowid) })
-})
+    `, [title, description, JSON.stringify(options), req.user.user_id, eligibility,
+        JSON.stringify(emails), new Date(b.closesAt).toISOString()])
+    res.status(201).json({ id: Number(info.insertId) })
+}))
 
-api.get('/polls/:id', requireUser, (req, res) => {
-    const e = loadElection(req.params.id)
+api.get('/polls/:id', requireUser, route(async (req, res) => {
+    const e = await loadElection(req.params.id)
     if (!e || (e.status === 'draft' && e.creator_id !== req.user.user_id)) {
         return fail(res, 404, 'NOT_FOUND', 'Poll not found.')
     }
-    res.json(pollSummary(e, req.user))
-})
+    res.json(await pollSummary(e, req.user))
+}))
 
-// Freeze the voter list and compute the Merkle root. After this, nobody can be added.
-api.post('/polls/:id/open', requireUser, (req, res) => {
-    const e = loadElection(req.params.id)
+// Open the poll: build the Merkle tree from everyone eligible who has a key and
+// publish its root. People who register a key later are added (new root).
+api.post('/polls/:id/open', requireUser, route(async (req, res) => {
+    const e = await loadElection(req.params.id)
     if (!e) return fail(res, 404, 'NOT_FOUND', 'Poll not found.')
     if (e.creator_id !== req.user.user_id) return fail(res, 403, 'FORBIDDEN', 'Only the creator can open this poll.')
     if (e.status !== 'draft') return fail(res, 400, 'NOT_DRAFT', 'This poll is already open or closed.')
+    if ((await eligibleUsers(e)).length === 0) return fail(res, 400, 'NO_VOTERS', 'Nobody eligible has a voting key yet.')
 
-    const voters = eligibleUsers(e)
-    if (voters.length === 0) return fail(res, 400, 'NO_VOTERS', 'Nobody eligible has a voting key yet.')
-    if (voters.length > 2 ** DEPTH) return fail(res, 400, 'TOO_MANY_VOTERS', `At most ${2 ** DEPTH} voters.`)
-
-    const tree = new PoseidonMerkleTree(DEPTH, hasher)
-    for (const v of voters) tree.append({ x: v.pk_x, y: v.pk_y })
-    tree.finalize()
-    const root = tree.getRoot().toString()
-
-    db.transaction(() => {
-        const insert = db.prepare(`
-            INSERT INTO voters (election_id, leaf_index, pk_x, pk_y, leaf) VALUES (?, ?, ?, ?, ?)
-        `)
-        voters.forEach((v, i) => insert.run(e.election_id, i, v.pk_x, v.pk_y, tree.leaves[i].toString()))
-        db.prepare(`UPDATE elections SET status = 'open', merkle_root = ? WHERE election_id = ?`)
-            .run(root, e.election_id)
-    })()
-
+    const { root } = await tx(async (conn) => {
+        await q(`UPDATE elections SET status = 'open' WHERE election_id = ?`, [e.election_id], conn)
+        return syncVoters(conn, e.election_id)
+    })
     res.json({ root })
-})
+}))
 
-api.post('/polls/:id/close', requireUser, (req, res) => {
-    const e = loadElection(req.params.id)
+api.post('/polls/:id/close', requireUser, route(async (req, res) => {
+    const e = await loadElection(req.params.id)
     if (!e) return fail(res, 404, 'NOT_FOUND', 'Poll not found.')
     if (e.creator_id !== req.user.user_id) return fail(res, 403, 'FORBIDDEN', 'Only the creator can close this poll.')
-    db.prepare(`UPDATE elections SET status = 'closed' WHERE election_id = ? AND status = 'open'`).run(e.election_id)
+    await q(`UPDATE elections SET status = 'closed' WHERE election_id = ? AND status = 'open'`, [e.election_id])
     res.json({ ok: true })
-})
+}))
 
 // ALL leaves, to everyone. Never offer "the path for my key": that request
 // alone would tell the server who is about to vote.
-api.get('/polls/:id/tree', requireUser, (req, res) => {
-    const e = loadElection(req.params.id)
+// Root and leaves are read in one transaction so they always match each other.
+api.get('/polls/:id/tree', requireUser, route(async (req, res) => {
+    const e = await loadElection(req.params.id)
     if (!e || e.status === 'draft') return fail(res, 404, 'NOT_FOUND', 'Poll is not open.')
-    const leaves = db.prepare('SELECT leaf FROM voters WHERE election_id = ? ORDER BY leaf_index')
-        .all(e.election_id).map((r) => r.leaf)
-    res.json({ root: e.merkle_root, depth: DEPTH, leaves })
-})
+    const tree = await tx(async (conn) => {
+        const row = await one('SELECT merkle_root FROM elections WHERE election_id = ? LOCK IN SHARE MODE', [e.election_id], conn)
+        const leaves = (await q('SELECT leaf FROM voters WHERE election_id = ? ORDER BY leaf_index', [e.election_id], conn))
+            .map((r) => r.leaf)
+        return { root: row.merkle_root, depth: DEPTH, leaves }
+    })
+    res.json(tree)
+}))
 
 // --------------------------------------------------
 // SUBMIT VOTE: no session on purpose (the browser sends no cookies here)
@@ -395,7 +443,7 @@ api.post('/polls/:id/vote', async (req, res) => {
         if (!valid) return fail(res, 400, 'BAD_PROOF', 'Invalid zero-knowledge proof.')
 
         // 2. The poll exists and is open
-        const e = loadElection(req.params.id)
+        const e = await loadElection(req.params.id)
         if (!e) return fail(res, 404, 'NOT_FOUND', 'Poll not found.')
         if (e.status !== 'open') return fail(res, 403, 'POLL_CLOSED', 'This poll is not open.')
 
@@ -404,8 +452,11 @@ api.post('/polls/:id/vote', async (req, res) => {
             return fail(res, 400, 'BAD_PROOF', 'Proof is for a different poll.')
         }
 
-        // 4. The proof uses the voter list frozen when the poll opened
-        if (publicSignals[SIG.merkleRoot] !== String(e.merkle_root)) {
+        // 4. The proof uses this poll's voter list: the current root or an
+        //    earlier one (the list only grows, so earlier roots hold fewer, valid voters)
+        const knownRoot = await one('SELECT 1 AS ok FROM election_roots WHERE election_id = ? AND root = ?',
+            [e.election_id, publicSignals[SIG.merkleRoot]])
+        if (!knownRoot) {
             return fail(res, 400, 'ROOT_MISMATCH', 'Proof was made for a different voter list.')
         }
 
@@ -423,18 +474,16 @@ api.post('/polls/:id/vote', async (req, res) => {
 
         // 6. Nullifier unused → store. One transaction, so a duplicate stores nothing.
         const nullifier = publicSignals[SIG.nullifier]
-        db.transaction(() => {
-            db.prepare('INSERT INTO nullifiers (election_id, nullifier) VALUES (?, ?)')
-                .run(e.election_id, nullifier)
-            db.prepare(`
-                INSERT INTO ballots (election_id, nullifier, vote, ballot_commitment) VALUES (?, ?, ?, ?)
-            `).run(e.election_id, nullifier, vote, commitment)
-        })()
+        await tx(async (conn) => {
+            await q('INSERT INTO nullifiers (election_id, nullifier) VALUES (?, ?)', [e.election_id, nullifier], conn)
+            await q('INSERT INTO ballots (election_id, nullifier, vote, ballot_commitment) VALUES (?, ?, ?, ?)',
+                [e.election_id, nullifier, vote, commitment], conn)
+        })
 
         res.status(201).json({ ok: true })
     } catch (error) {
-        // SQLite UNIQUE constraint catches duplicate votes
-        if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        // The UNIQUE (election_id, nullifier) key catches duplicate votes
+        if (isDuplicate(error)) {
             return fail(res, 409, 'NULLIFIER_USED', 'A ballot from this voter is already counted.')
         }
         console.error(error)
@@ -446,19 +495,19 @@ api.post('/polls/:id/vote', async (req, res) => {
 // RESULTS
 // --------------------------------------------------
 
-api.get('/polls/:id/results', requireUser, (req, res) => {
-    const e = loadElection(req.params.id)
+api.get('/polls/:id/results', requireUser, route(async (req, res) => {
+    const e = await loadElection(req.params.id)
     if (!e || e.status === 'draft') return fail(res, 404, 'NOT_FOUND', 'Poll not found.')
     const options = JSON.parse(e.options)
     const counts = options.map(() => 0)
     // Ordered by nullifier, NOT arrival time: arrival order could link
     // "who just voted" to a row of the public log.
-    const ballots = db.prepare(`
+    const ballots = await q(`
         SELECT nullifier, vote AS choice FROM ballots WHERE election_id = ? ORDER BY nullifier
-    `).all(e.election_id)
+    `, [e.election_id])
     for (const b of ballots) counts[b.choice] += 1
     res.json({ counts, total: ballots.length, ballots })
-})
+}))
 
 // Health check for the host
 api.get('/health', (req, res) => res.json({ ok: true, zk: Boolean(verificationKey), email: EMAIL_ENABLED }))
@@ -468,9 +517,19 @@ app.use('/api', api)
 // Unknown API route → JSON 404 (other paths fall through to the static site)
 app.use('/api', (req, res) => fail(res, 404, 'NOT_FOUND', 'No such API route.'))
 
+// Any error thrown by a route → JSON 500 (details stay in the server log)
+app.use((error, req, res, next) => {
+    console.error(error)
+    if (res.headersSent) return next(error)
+    fail(res, 500, 'SERVER_ERROR', 'Something went wrong on the server.')
+})
+
 // --------------------------------------------------
 // START SERVER
 // --------------------------------------------------
+
+// Catch up open polls with anyone who registered a key while the server was down
+await syncOpenElections()
 
 app.listen(PORT, () => {
     console.log(`Wildcat ZeroPoll running on http://localhost:${PORT}`)

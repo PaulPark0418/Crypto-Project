@@ -321,7 +321,7 @@ async function create(root, _route, ctx) {
 
         <p class="field-error" id="form-error" role="alert"></p>
         <button class="btn btn-primary" type="submit">Save draft</button>
-        <p class="hint">You can review it before opening. Once a poll opens, the voter list is locked.</p>
+        <p class="hint">You can review it before opening. Anyone eligible who sets up a voting key later can still join while it is open.</p>
       </form>
     </section>`;
 
@@ -422,7 +422,7 @@ async function poll(root, route, ctx) {
       ${p.isCreator ? `
         <section class="card narrow creator-panel">
           <h2>Ready to open?</h2>
-          <p>${esc(plural(p.memberCount, 'person'))} with a registered voting key can vote right now. When you open the poll, that list is locked in. People who register later cannot join this poll.</p>
+          <p>${esc(plural(p.memberCount, 'person'))} with a registered voting key can vote right now. People who are eligible and set up a voting key later join automatically while the poll is open.</p>
           <p class="field-error" id="open-error" role="alert"></p>
           <button class="btn btn-primary" id="open-poll">Open voting</button>
         </section>` : '<p class="narrow empty">This poll has not opened yet.</p>'}`;
@@ -537,7 +537,7 @@ async function poll(root, route, ctx) {
       let msg = errorMessage(err);
       if (err instanceof ApiError && err.code === 'NULLIFIER_USED') msg = 'A ballot from you is already counted in this poll. Each person votes once.';
       if (err instanceof ApiError && err.code === 'ROOT_MISMATCH') msg = 'This poll’s voter list changed. Reload the page and try again.';
-      if (err instanceof NotEligibleError) msg = 'You are not on the voter list for this poll. The list was locked when the poll opened.';
+      if (err instanceof NotEligibleError) msg = 'You are not on the voter list for this poll. Only eligible people with a voting key can vote.';
       $(root, '#ballot-error').textContent = msg;
     }
   });
@@ -670,8 +670,8 @@ async function how(root) {
           <p>Your browser picks a random secret key and locks it in this browser with your password. From it, the browser computes a public key and sends only that, with your email, to the server. Each email can register one key.</p>
         </li>
         <li>
-          <h3>The voter list is locked when a poll opens</h3>
-          <p>When the creator opens a poll, the server puts every eligible public key into a Merkle tree and publishes its root: one number that stands for the whole list. Nobody can be added or removed after that.</p>
+          <h3>The server publishes the voter list</h3>
+          <p>When the creator opens a poll, the server puts every eligible public key into a Merkle tree and publishes its root: one number that stands for the whole list. If someone eligible sets up a key later, their key is added and a new root is published. Nobody is ever removed.</p>
         </li>
         <li>
           <h3>You seal your choice</h3>
@@ -679,11 +679,11 @@ async function how(root) {
         </li>
         <li>
           <h3>You prove you may vote, without saying who you are</h3>
-          <p>Your browser makes a zero-knowledge proof of three facts: you hold the secret key of one of the keys on the locked list; your one-time code for this poll comes from that key; and the sealed envelope holds a valid choice. The proof shows that these are true without revealing any of them.</p>
+          <p>Your browser makes a zero-knowledge proof of three facts: you hold the secret key of one of the keys on the list; your one-time code for this poll comes from that key; and the sealed envelope holds a valid choice. The proof shows that these are true without revealing any of them.</p>
         </li>
         <li>
           <h3>The server checks and counts</h3>
-          <p>Your ballot is sent without your login cookie, so the server cannot tell which account sent it. It checks the proof, that the proof uses this poll’s locked list, that your choice opens the sealed envelope, and that the one-time code is new. Then it counts your choice.</p>
+          <p>Your ballot is sent without your login cookie, so the server cannot tell which account sent it. It checks the proof, that the proof uses this poll’s list, that your choice opens the sealed envelope, and that the one-time code is new. Then it counts your choice.</p>
         </li>
       </ol>
 

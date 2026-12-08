@@ -6,13 +6,19 @@ the website, the circuit files and the API; votes are Groth16 proofs from
 
 ## Run it
 
+The data lives in **MySQL**. The server reads its address from `MYSQL_URL`
+(format `mysql://user:password@host:3306/database`) and creates the tables itself.
+Locally you can use your own MySQL, or Railway's MySQL through its **public** URL
+(MySQL service → Variables → `MYSQL_PUBLIC_URL`; this is the live data, so be careful).
+
 ```bash
 npm install                 # first time (also refreshes package-lock.json)
+export MYSQL_URL='mysql://...'   # Windows PowerShell: $env:MYSQL_URL='mysql://...'
 npm run zk:compile          # once per circuit change: needs the circom 2 compiler
 npm run zk:setup            # once per circuit change: makes Voting_final.zkey + verification_key.json
 npm run test:compat         # browser crypto == circuit/backend crypto
 npm start                   # http://localhost:3000
-npm run test:e2e            # in a 2nd terminal: real proof, tamper check, double-vote check
+npm run test:e2e            # 2nd terminal, same MYSQL_URL: real proofs, tamper, double vote, late sign-up
 ```
 
 Locally, sign-in codes are printed in the server console. Online, they are emailed through Brevo (below).
@@ -33,12 +39,13 @@ Railway builds the GitHub repo with `npm install` and runs `npm start`.
 
 **In Railway**
 1. New Project → Deploy from GitHub repo → pick this repo (and branch).
-2. Right-click the service → **Attach volume**, mount path `/data`. The database is stored there
-   (`RAILWAY_VOLUME_MOUNT_PATH/voting.db`), so it survives redeploys.
-3. Service → **Variables**:
+2. In the project: **+ Create → Database → MySQL**. Railway runs it as its own service with its
+   own volume; its **Data** tab shows the tables and rows.
+3. App service → **Variables**:
 
 | Variable | Value |
 |---|---|
+| `MYSQL_URL` | `${{MySQL.MYSQL_URL}}` (a reference to the MySQL service; uses the private network) |
 | `BREVO_API_KEY` | the Brevo API key |
 | `MAIL_FROM` | the sender email you verified in Brevo |
 
@@ -53,11 +60,12 @@ email must go through an HTTPS API.
 | Step | Where | What |
 |---|---|---|
 | Register | browser → `POST /api/identity` | browser makes `sk`, sends only `pk = sk·Base8` (Baby Jubjub) |
-| Open poll | server | freezes eligible keys, leaf = `Poseidon(pk.x, pk.y)`, computes the Merkle root |
+| Open poll | server | puts eligible keys in the tree, leaf = `Poseidon(pk.x, pk.y)`, computes the Merkle root |
+| Late sign-up | server, on `POST /api/identity` | appends the new key to every open poll it is eligible for, saves the new root; all roots are kept in `election_roots` |
 | Get list | `GET /api/polls/:id/tree` | browser downloads **all** leaves, rebuilds the root, finds its path |
 | Prove | browser | `nullifier = Poseidon(sk, electionId)`, `ballotCommitment = Poseidon(vote, salt, electionId)`, Groth16 proof |
 | Submit | `POST /api/polls/:id/vote`, **no cookie** | `{ proof, publicSignals, ballot: { vote, salt } }` |
-| Check | server | verify proof → poll open → electionId → root → `Poseidon(vote, salt, electionId) == ballotCommitment` → nullifier unused |
+| Check | server | verify proof → poll open → electionId → root is one of this poll's roots → `Poseidon(vote, salt, electionId) == ballotCommitment` → nullifier unused |
 
 `publicSignals = [merkleRoot, electionId, nullifier, ballotCommitment]` (the circuit's public inputs, in order).
 
@@ -115,11 +123,26 @@ email must go through an HTTPS API.
 | `.gitignore` | **New.** node_modules, the database, setup intermediates |
 | `Scripts/*.sql` | **Removed** (Senate-votes SQL from another assignment) |
 
+## Change: MySQL and late sign-ups
+
+| File | Change |
+|---|---|
+| `backend/database.mjs` | SQLite (`better-sqlite3`) → MySQL (`mysql2`). Same tables in MySQL syntax, plus **`election_roots`** (every root a poll's tree has had). Exports `q`, `one`, `tx`, `initDatabase`, `isDuplicate` |
+| `backend/server.mjs` | Every query is now `await`ed; handlers are wrapped so errors become JSON 500s. New `syncVoters`: on open **and** whenever someone registers a key, eligible keys missing from an open poll are appended and a new root is saved. Votes accept any root in `election_roots`. Duplicate checks use MySQL's `ER_DUP_ENTRY` |
+| `backend/tests/test-e2e.mjs` | Two voters: Bob registers after the poll opened and still votes; Alice's proof made before Bob joined (older root) is still accepted |
+| `zkvote-frontend/js/views.js` | Texts no longer say the list is locked |
+| `package.json` | `better-sqlite3` → `mysql2` |
+
 ## Known limits (say these in the presentation)
 
 - The server knows who registered (email ↔ public key) but cannot link a key to a nullifier.
 - Network metadata (IP, timing) is not hidden; the server does not log IPs with ballots.
 - Tiny polls give weak anonymity.
+- The voter list grows while a poll is open. A ballot proven against an older root shows the voter
+  was among the first people on the list, and someone voting right after joining is easier to guess
+  from timing. The browser always proves against the newest root to keep this small.
+- `ballots.ballot_id` is auto-numbered, so the database (not the public results) keeps arrival order.
+  Someone with access to the database and Railway's request logs could try to match ballots to sign-ins by time.
 - The browser trusts the site's JavaScript.
 - Groth16 setup was done by one person; its random values must be trusted.
 - JavaScript BigInts cannot be wiped from memory; `sk` lives as one only while proving.
