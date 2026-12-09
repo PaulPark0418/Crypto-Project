@@ -1,150 +1,203 @@
 # Wildcat ZeroPoll
 
-Anonymous, one-person-one-vote polls for Davidson. One Express server serves
-the website, the circuit files and the API; votes are Groth16 proofs from
-`circuits/Voting.circom`, made in the voter's browser.
+Anonymous, one-person-one-vote polls for Davidson College.
 
-## Run it
+Anyone with an `@davidson.edu` email can create a poll and vote in one. The server checks that
+every ballot comes from an eligible person who has not voted yet, **without ever learning who cast
+which ballot**. This works with a zero-knowledge proof that the voter's browser makes on its own.
 
-The data lives in **MySQL**. The server reads its address from `MYSQL_URL`
-(format `mysql://user:password@host:3306/database`) and creates the tables itself.
-Locally you can use your own MySQL, or Railway's MySQL through its **public** URL
-(MySQL service → Variables → `MYSQL_PUBLIC_URL`; this is the live data, so be careful).
-With the public URL, also set `MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true` (MySQL 8 login over a non-TLS link;
-only do this on a network you trust). On Railway itself (`*.railway.internal`) this is automatic.
+Live site: <https://crypto-project-production.up.railway.app>
+Course: CSC 354 Applied Cryptography, Davidson College
 
-```bash
-npm install                 # first time (also refreshes package-lock.json)
-export MYSQL_URL='mysql://...'   # Windows PowerShell: $env:MYSQL_URL='mysql://...'
-npm run zk:compile          # once per circuit change: needs the circom 2 compiler
-npm run zk:setup            # once per circuit change: makes Voting_final.zkey + verification_key.json
-npm run test:compat         # browser crypto == circuit/backend crypto
-npm start                   # http://localhost:3000
-npm run test:e2e            # 2nd terminal, same MYSQL_URL: real proofs, tamper, double vote, late sign-up
+## What a voter sees
+
+1. **Sign in** with a Davidson email and a 6-digit code sent to that inbox.
+2. **Set up a voting key** with a password (12+ characters). This happens once per account.
+3. **Create a poll** (2 to 10 choices, open to everyone or to a list of emails), or **vote** in an open one.
+4. **Check the results**: a count per choice and a public log of ballots. Each voter can find their own
+   receipt code in the log; nobody else knows which code is theirs.
+
+The cryptography stays out of sight: voting is a password and one button.
+
+## How it works
+
+### 1. A key that never leaves the browser
+The browser picks a random secret key `sk` and computes the public key `pk = sk·G` on the
+Baby Jubjub curve. Only `pk` is sent to the server, tied to the email. `sk` is encrypted with the
+user's password (scrypt → AES-256-GCM) and kept in the browser's localStorage. It is decrypted
+only while a proof is being made, and the buffers are overwritten with zeros right after.
+
+### 2. The voter list is a Merkle tree
+When a poll opens, the server puts the public key of every eligible person into a Poseidon
+Merkle tree (depth 10, up to 1,024 voters) and publishes its **root**: one number that stands for
+the whole list. If someone eligible sets up a key while the poll is open, their key is added and a
+new root is published. Keys are never removed, so every earlier root is still valid.
+
+### 3. The browser proves it may vote
+To vote, the browser downloads the whole list, finds its own leaf and the path to the root, and
+makes a Groth16 proof with the circuit `circuits/Voting.circom`. The proof says:
+
+> "I know the secret key of one of the public keys in this list. This nullifier comes from that key
+> and this poll. My vote is a valid choice and matches this sealed commitment."
+
+It does **not** say which key. The values the proof makes public are:
+
+| Public signal | Meaning |
+|---|---|
+| `merkleRoot` | the voter list the proof was made against |
+| `electionId` | the poll |
+| `nullifier = Poseidon(sk, electionId)` | a one-time code: the same person in the same poll always gets the same one |
+| `ballotCommitment = Poseidon(vote, salt, electionId)` | the sealed vote, so the vote cannot be swapped after the proof is made |
+
+### 4. The server checks and counts
+The ballot `{proof, publicSignals, ballot: {vote, salt}}` is sent **without the login cookie**, so
+the server cannot tell which account sent it. The server then checks, in order:
+
+1. the Groth16 proof is valid,
+2. the poll is open and the proof is for this poll,
+3. the root is one of this poll's roots,
+4. `Poseidon(vote, salt, electionId)` equals the commitment in the proof,
+5. the nullifier has not been used in this poll.
+
+The nullifier and the ballot are then saved in one transaction. A second vote by the same person
+has the same nullifier and is refused by a `UNIQUE` constraint.
+
+## Who knows what
+
+| | Knows | Never learns |
+|---|---|---|
+| **Server and database** | each email and its public key; which keys are on each poll's list; every ballot's choice and nullifier | the secret key or password; which public key cast which ballot |
+| **Voter's browser** | the secret key (encrypted at rest), its own receipt code | other voters' secrets |
+| **Anyone viewing results** | counts per choice and the list of nullifiers | who any nullifier belongs to |
+
+## What it protects against
+
+| Attempt | Stopped by | Server answer |
+|---|---|---|
+| Voting twice | same nullifier → `UNIQUE(election_id, nullifier)` | `409 NULLIFIER_USED` |
+| Voting without being on the list | no Merkle path to the root → no valid proof | — |
+| Voting with someone else's public key | needs their secret key → no valid proof | — |
+| Changing the vote after the proof | commitment recomputed by the server | `400 BAD_BALLOT` |
+| Changing the commitment too | public signals no longer match the proof | `400 BAD_PROOF` |
+| Reusing a proof from another poll | `electionId` inside the proof, nullifier and commitment | `400 BAD_PROOF` |
+| A proof against a made-up list | root must be one of the poll's roots | `400 ROOT_MISMATCH` |
+| A choice out of range (e.g. 10, or p−1) | `Num2Bits` + `LessThan` in the circuit, range check on the server | — / `400 BAD_BALLOT` |
+| Stealing the browser's storage | secret key is encrypted with scrypt + AES-256-GCM | — |
+| Guessing a sign-in code | 10-minute expiry, 5 attempts, 60 s resend limit, constant-time compare | `400 BAD_CODE` |
+
+## Project layout
+
+```
+circuits/Voting.circom      the voting circuit (the rules a ballot must satisfy)
+scripts/zk-setup.mjs        Groth16 trusted setup
+build/                      compiled circuit: Voting.wasm, Voting_final.zkey, verification_key.json
+zkvote-frontend/            the website (runs in the voter's browser)
+  js/main.js, views.js      routing and the screens
+  js/api.js                 the only file that talks to the server
+  js/vote.js                one vote, end to end
+  js/config.js              shared settings (limits, circuit paths, signal order)
+  js/crypto/                field.js, babyjub.js, keystore.js, merkle.js, prover.js (+ worker)
+backend/
+  server.mjs                Express: website, API, proof verification, voter-list updates
+  database.mjs              MySQL connection and tables
+  poseidon-merkle.mjs       Poseidon Merkle tree used when a poll's list is built
+  tests/                    crypto compatibility, circuit, and end-to-end tests
 ```
 
-Locally, sign-in codes are printed in the server console. Online, they are emailed through Brevo (below).
-Several voters on one computer: use a different browser or private window for each.
+## Shared rules
 
-If you change `Voting.circom`: install the circom 2 binary, run `npm run zk:compile`,
-then `npm run zk:setup` again, and commit the new `build/` files.
+These must be identical in the circuit, the browser and the server.
+
+| Rule | Value |
+|---|---|
+| Public key | Baby Jubjub, `pk = sk·Base8`, `1 ≤ sk < subgroup order` |
+| Merkle leaf | `Poseidon(pk.x, pk.y)` |
+| Tree | depth 10, empty leaf 0, parent `Poseidon(left, right)`, path index 0 = left |
+| Nullifier | `Poseidon(sk, electionId)` |
+| Commitment | `Poseidon(vote, salt, electionId)` |
+| Choices | 2 to 10 (`Voting(10, 10)` accepts votes 0..9) |
+| Poll id | an integer; it is the circuit's `electionId` |
+| Public signals | `[merkleRoot, electionId, nullifier, ballotCommitment]`, in this order |
+
+## Data
+
+All data is in MySQL. No table links a ballot to a person.
+
+| Table | Holds |
+|---|---|
+| `users` | email, public key |
+| `login_codes`, `sessions` | hashes of sign-in codes and session tokens (never the raw values) |
+| `elections` | polls: question, choices, eligibility, closing time, current root, status |
+| `voters` | each poll's Merkle leaves |
+| `election_roots` | every root each poll's list has had |
+| `nullifiers` | used nullifiers, unique per poll |
+| `ballots` | nullifier, vote, commitment: no user, no public key, no time |
+
+## Run it locally
+
+Needs Node 22 and a MySQL database. The server reads the database address from `MYSQL_URL`
+(`mysql://user:password@host:3306/database`) and creates the tables itself.
+
+```bash
+npm install
+export MYSQL_URL='mysql://...'      # Windows PowerShell: $env:MYSQL_URL='mysql://...'
+npm start                           # http://localhost:3000
+```
+
+Without Brevo settings, sign-in codes are printed in the server console. To try several voters on
+one computer, use a different browser or a private window for each.
+
+To use Railway's MySQL from your computer, take `MYSQL_PUBLIC_URL` from the MySQL service and also set
+`MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL=true` (MySQL 8 login over a link without TLS; only on a network you trust).
+
+### Changing the circuit
+Install the circom 2 compiler, then run `npm run zk:compile` and `npm run zk:setup`, and commit the
+new files in `build/`. Old keys do not verify proofs from a changed circuit.
+
+## Tests
+
+| Command | Checks |
+|---|---|
+| `npm run test:merkle` | the Merkle tree implementation |
+| `npm run test:compat` | browser crypto gives the same keys, leaves, nullifiers and commitments as circomlibjs |
+| `npm run test:witness` | a valid input satisfies the circuit |
+| `npm run test:invalid` | invalid inputs (vote 10, vote p−1) are rejected |
+| `npm run test:e2e` | against a running server (same `MYSQL_URL`), with real proofs: a tampered ballot is refused, a vote counts, a second vote is refused, a person who signs up after the poll opened can vote, and a proof made against an older root is accepted |
 
 ## Deploy to Railway
 
-Railway builds the GitHub repo with `npm install` and runs `npm start`.
-
-**Before the first deploy**
-1. `build/Voting_js/Voting.wasm`, `build/Voting_final.zkey` and `build/verification_key.json` must be committed
-   (made by `npm run zk:compile` + `npm run zk:setup`). The server does not run the setup.
-2. Brevo (free, 300 emails/day): sign up at brevo.com, add and verify a **sender** email under
-   Senders, then create an **API key** under SMTP & API → API Keys. Never commit the key.
-
-**In Railway**
-1. New Project → Deploy from GitHub repo → pick this repo (and branch).
-2. In the project: **+ Create → Database → MySQL**. Railway runs it as its own service with its
-   own volume; its **Data** tab shows the tables and rows.
+1. Commit `build/Voting_js/Voting.wasm`, `build/Voting_final.zkey` and `build/verification_key.json`.
+   The server does not run the trusted setup.
+2. Railway: **New Project → Deploy from GitHub repo**, then **+ Create → Database → MySQL**.
 3. App service → **Variables**:
 
 | Variable | Value |
 |---|---|
-| `MYSQL_URL` | `${{MySQL.MYSQL_URL}}` (a reference to the MySQL service; uses the private network) |
-| `BREVO_API_KEY` | the Brevo API key |
-| `MAIL_FROM` | the sender email you verified in Brevo |
+| `MYSQL_URL` | `${{MySQL.MYSQL_URL}}` (Railway's private network) |
+| `BREVO_API_KEY` | API key from Brevo (SMTP & API → API Keys). Never commit it |
+| `MAIL_FROM` | a sender email verified in Brevo |
 
-4. Service → Settings → Networking → **Generate Domain**. Open it; `/api/health` should show
+4. **Settings → Networking → Generate Domain**. `/api/health` should return
    `{"ok":true,"zk":true,"email":true}`.
 
-Why Brevo and not Gmail: Railway blocks SMTP (ports 25/465/587) on Free, Trial and Hobby plans, so
-email must go through an HTTPS API.
+Email goes through Brevo's HTTPS API because Railway blocks SMTP ports on Free, Trial and Hobby plans.
 
+## Known limits
 
+- The server knows who registered (email ↔ public key), though not which ballot a key cast.
+- Small polls give weak anonymity: with 3 voters, a ballot is only hidden among 3 people.
+- Network metadata (IP address, timing) is not hidden. Someone with the server's request logs could
+  try to match a ballot to a recent sign-in by time; the database also keeps ballots in arrival order.
+- The voter list can grow while a poll is open. A proof against an older root shows the voter was
+  among the people on the list at that time. The browser always uses the newest root.
+- The server sees each vote in plain text (just not whose it is), so it can see a running tally.
+- The browser trusts the JavaScript the site sends.
+- The Groth16 trusted setup was done by one person; a real deployment would use a multi-party ceremony.
+- JavaScript BigInts cannot be wiped from memory, so `sk` exists as one only for the few seconds of proving.
+- A lost key cannot be recovered without its backup, and an account cannot register a second key.
 
-| Step | Where | What |
-|---|---|---|
-| Register | browser → `POST /api/identity` | browser makes `sk`, sends only `pk = sk·Base8` (Baby Jubjub) |
-| Open poll | server | puts eligible keys in the tree, leaf = `Poseidon(pk.x, pk.y)`, computes the Merkle root |
-| Late sign-up | server, on `POST /api/identity` | appends the new key to every open poll it is eligible for, saves the new root; all roots are kept in `election_roots` |
-| Get list | `GET /api/polls/:id/tree` | browser downloads **all** leaves, rebuilds the root, finds its path |
-| Prove | browser | `nullifier = Poseidon(sk, electionId)`, `ballotCommitment = Poseidon(vote, salt, electionId)`, Groth16 proof |
-| Submit | `POST /api/polls/:id/vote`, **no cookie** | `{ proof, publicSignals, ballot: { vote, salt } }` |
-| Check | server | verify proof → poll open → electionId → root is one of this poll's roots → `Poseidon(vote, salt, electionId) == ballotCommitment` → nullifier unused |
+## Built with
 
-`publicSignals = [merkleRoot, electionId, nullifier, ballotCommitment]` (the circuit's public inputs, in order).
-
-## Shared rules (must match everywhere)
-
-| Rule | Value | Lives in |
-|---|---|---|
-| Public key | Baby Jubjub, `sk·Base8`, `1 ≤ sk < subOrder` | circuit `BabyPbk`, `zkvote-frontend/js/crypto/babyjub.js` |
-| Merkle leaf | `Poseidon(pk.x, pk.y)` | circuit, `babyjub.js`, `backend/poseidon-merkle.mjs` |
-| Tree | depth 10, empty leaf 0, parent `Poseidon(left, right)`, pathIndices 0 = left | circuit, `merkle.js`, `poseidon-merkle.mjs` |
-| Nullifier | `Poseidon(sk, electionId)` | circuit, `vote.js` |
-| Commitment | `Poseidon(vote, salt, electionId)` | circuit, `vote.js`, `server.mjs` |
-| Choices | 2–10 (`Voting(10, 10)` accepts votes 0..9) | circuit, `config.js MAX_OPTIONS`, `server.mjs MAX_OPTIONS` |
-| Poll id | integer (it is the circuit's `electionId`) | `database.mjs`, `server.mjs` |
-| API | routes, bodies and error codes | `zkvote-frontend/js/api.js` |
-
-## What changed when the parts were merged (design A: ballot commitment)
-
-### Circuit
-- `Voting.circom` is the source of truth for keys, leaves and signals.
-- Choice limit raised from 4 to 10: the vote check is now `Num2Bits(4)` + `LessThan(4)` against a
-  new template parameter `MAX_CHOICES` (`Voting(10, 10)`). **Needs `npm run zk:compile` and a new
-  `npm run zk:setup`**; old keys will not verify new proofs.
-
-### Frontend (`zkvote-frontend/`)
-| File | Change |
-|---|---|
-| `js/crypto/babyjub.js` | **New.** Derives `pk = sk·Base8` like `BabyPbk`; `leafOf(pk) = Poseidon(x, y)` |
-| `js/crypto/field.js` | Private keys drawn below the Baby Jubjub subgroup order; `fingerprint` accepts `{x, y}` |
-| `js/crypto/keystore.js` | Stores `pk` as `{x, y}`; storage key `zkvote.identity.v2` (old prototype keys ignored) |
-| `js/vote.js` | Finds its leaf `Poseidon(x, y)`; computes nullifier + commitment; sends `ballot: {vote, salt}` |
-| `js/config.js` | Circuit's input names and signal order; `/zk/Voting.wasm`, `/zk/Voting_final.zkey`; `MAX_OPTIONS = 4` |
-| `js/crypto/prover.js` | Real Groth16 prover only (demo prover removed) |
-| `js/api.js` | The only API client. `pubkey` is `{x, y}`; vote body adds `ballot`; new `BAD_BALLOT` error |
-| `js/api.mock.js`, `js/api-client.js` | **Removed** with demo mode (fake server, `?demo`, demo bar) |
-| `js/views.js` | Choice limit from `MAX_OPTIONS`; key comparisons use `{x, y}` |
-| `index.html` | Import map adds `@noble/curves` |
-| `package.json` | **New.** Marks the folder as ES modules so Node can import the shared crypto files |
-
-### Backend (`backend/`)
-| File | Change |
-|---|---|
-| `server.mjs` | Rewritten to the frontend's API: email-code sign-in with HttpOnly session cookie, key registration, polls (create/list/open/close), tree, vote, results. Serves the website and `/zk/` files. Checks the ballot commitment (design A). Paths are relative to the file. Votes return `ZK_NOT_READY` instead of crashing when the verification key is missing. Sign-in codes go only to the server console |
-| `database.mjs` | New `users`, `login_codes`, `sessions`; `elections` gains description, options, creator, eligibility, closes_at, status `draft/open/closed`, and an **INTEGER** id; `voters` stores `pk_x, pk_y, leaf, leaf_index`; `ballots` stores `nullifier, vote, ballot_commitment` (no user, no time). **Delete any old `backend/voting.db`.** |
-| `poseidon-merkle.mjs` | No change (used for the root at poll opening) |
-| `tests/test-compat.mjs` | **New.** Browser crypto vs circomlibjs, checked against `build/voting-input.json` |
-| `tests/test-e2e.mjs` | **New.** Real proof against the running server: tamper → `BAD_BALLOT`, vote → 201, again → `NULLIFIER_USED`. Signs in by writing a known code into the database |
-| `merkle.mjs` | **Removed** (old class "FeedbackAuthorized" CLI, unused) |
-
-### Project root
-| File | Change |
-|---|---|
-| `package.json` | Adds express, better-sqlite3, @noble/*, poseidon-lite; removes circom 1 (`circom@0.5`, cannot compile `pragma circom 2.1.6`), `starkjs`, `commander`, `ffjavascript`; adds npm scripts |
-| `scripts/zk-setup.mjs` | **New.** Cross-platform Groth16 setup (2^14 powers of tau; the circuit has 10,973 constraints) |
-| `.gitignore` | **New.** node_modules, the database, setup intermediates |
-| `Scripts/*.sql` | **Removed** (Senate-votes SQL from another assignment) |
-
-## Change: MySQL and late sign-ups
-
-| File | Change |
-|---|---|
-| `backend/database.mjs` | SQLite (`better-sqlite3`) → MySQL (`mysql2`). Same tables in MySQL syntax, plus **`election_roots`** (every root a poll's tree has had). Exports `q`, `one`, `tx`, `initDatabase`, `isDuplicate` |
-| `backend/server.mjs` | Every query is now `await`ed; handlers are wrapped so errors become JSON 500s. New `syncVoters`: on open **and** whenever someone registers a key, eligible keys missing from an open poll are appended and a new root is saved. Votes accept any root in `election_roots`. Duplicate checks use MySQL's `ER_DUP_ENTRY` |
-| `backend/tests/test-e2e.mjs` | Two voters: Bob registers after the poll opened and still votes; Alice's proof made before Bob joined (older root) is still accepted |
-| `zkvote-frontend/js/views.js` | Texts no longer say the list is locked |
-| `package.json` | `better-sqlite3` → `mysql2` |
-
-## Known limits (say these in the presentation)
-
-- The server knows who registered (email ↔ public key) but cannot link a key to a nullifier.
-- Network metadata (IP, timing) is not hidden; the server does not log IPs with ballots.
-- Tiny polls give weak anonymity.
-- The voter list grows while a poll is open. A ballot proven against an older root shows the voter
-  was among the first people on the list, and someone voting right after joining is easier to guess
-  from timing. The browser always proves against the newest root to keep this small.
-- `ballots.ballot_id` is auto-numbered, so the database (not the public results) keeps arrival order.
-  Someone with access to the database and Railway's request logs could try to match ballots to sign-ins by time.
-- The browser trusts the site's JavaScript.
-- Groth16 setup was done by one person; its random values must be trusted.
-- JavaScript BigInts cannot be wiped from memory; `sk` lives as one only while proving.
+Circom 2 and circomlib (Poseidon, Baby Jubjub, comparators) · snarkjs (Groth16) ·
+Noble (curves, ciphers, hashes) · poseidon-lite · Node.js 22 and Express · MySQL (mysql2) ·
+Railway · Brevo
