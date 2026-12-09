@@ -239,7 +239,7 @@ function restoreScreen(root, ctx) {
       <h1>Restore your voting key</h1>
       <p class="lede">Your account already has a voting key, but it is not in this browser. Paste the backup you saved when you made it.</p>
       ${restoreForm('restore')}
-      <p class="aside">Lost the backup? Ask the poll organizer to reset your key. Resets only apply to polls that have not opened yet, so nobody can vote twice.</p>
+      <p class="aside">Lost the backup? The key cannot be recovered: only the backup and your password can unlock it. Each account keeps one key so that nobody can vote twice, so a new key cannot be made for this email either.</p>
     </section>`;
   bindRestore(root, ctx, 'restore');
 }
